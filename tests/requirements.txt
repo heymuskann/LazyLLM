@@ -21,3 +21,4 @@ huggingface-hub==0.35.3
 pypdf<=6.5.0
 
 mcp>=1.12,<2
+supermemory>=5.0.1,<6
