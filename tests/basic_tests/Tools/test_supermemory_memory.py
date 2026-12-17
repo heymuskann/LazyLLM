@@ -8,7 +8,8 @@ import supermemory
 
 import lazyllm
 from lazyllm import LOG
-from lazyllm.tools.memory import Memory
+from lazyllm.tools.memory import Memory, memory_hook
+from lazyllm.tools.memory import memory as memory_module
 
 
 class FakeSupermemory(object):
@@ -369,6 +370,38 @@ def test_forgetting_for_a_user_with_nothing_saved_finds_nothing(fake):
 
     assert memory.forget('my old address', user_id='carol') == []
     assert memory.forget_memories(['m1'], user_id='carol') == []
+
+
+def test_memory_without_a_source_picks_supermemory_when_only_its_key_is_set(fake):
+    with lazyllm.config.temp('memu_api_key', ''), lazyllm.config.temp('mem0_api_key', ''), \
+            lazyllm.config.temp('supermemory_api_key', 'sm_test'):
+        memory = Memory(client=fake.client())
+
+    memory.add('I am vegetarian', user_id='alice')
+
+    assert [path for path, _ in fake.sent('POST', 'document/batch')] == ['/ns/lazyllm:alice:default/document/batch']
+
+
+def test_memory_hook_saves_each_call_for_the_user_in_lazyllm_globals(fake, monkeypatch):
+    built = []
+    monkeypatch.setattr(memory_module, 'Memory', lambda: built.append(fake.memory()) or built[-1])
+    monkeypatch.setattr(memory_module, '_hook_memory', None)
+    chef = lazyllm.ActionModule(lambda query: 'Noted.')
+    chef.register_hook(memory_hook)
+
+    lazyllm.globals['user_id'] = 'alice'
+    try:
+        chef('I am vegetarian')
+        chef('I live in Lisbon')
+    finally:
+        lazyllm.globals.pop('user_id', None)
+
+    # One memory serves every call, so its client, what it saved and an outage pause carry over.
+    assert len(built) == 1
+    assert [(path, [doc['content'] for doc in body['documents']]) for path, body in fake.sent(
+        'POST', 'document/batch')] == [
+        ('/ns/lazyllm:alice:default/document/batch', ['user: I am vegetarian\n\nassistant: Noted.']),
+        ('/ns/lazyllm:alice:default/document/batch', ['user: I live in Lisbon\n\nassistant: Noted.'])]
 
 
 def test_only_the_text_of_user_and_assistant_messages_is_saved(fake):
