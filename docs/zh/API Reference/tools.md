@@ -517,3 +517,15 @@
 ::: lazyllm.tools.rag.query_enh_ac.QueryEnhACProcessor
     members: __call__, get_matches, update_data_source, update_discriminator
     exclude-members:
+
+::: lazyllm.tools.memory.base.LazyLLMMemoryBase
+    members: add, get
+    exclude-members:
+
+::: lazyllm.tools.memory.supplier.supermemory.SupermemoryMemory
+    members: 
+    exclude-members:
+
+::: lazyllm.tools.memory.supplier.supermemory.OnlineSupermemoryMemory
+    members: forget, forget_memories
+    exclude-members:
