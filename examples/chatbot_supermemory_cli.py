@@ -45,8 +45,9 @@ while True:
                 forgotten = memory.forget_memories([match['id'] for match in matches], user_id=user_id)
                 LOG.info(f'Forgot {len(forgotten)} memories.')
         except (ValueError, RuntimeError) as e:
-            # Forgetting never fails quietly: a description that's too long, or supermemory being down, shows here
-            LOG.warning(f'Nothing was forgotten: {e}')
+            # Forgetting never fails quietly: a description that's too long, supermemory being down, or a memory
+            # it couldn't forget shows here
+            LOG.warning(f'Forgetting failed: {e}')
         continue
 
     # Recall the memories related to this message, then the user's profile

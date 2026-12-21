@@ -26,6 +26,9 @@ _MAX_BATCH = 600
 _UNSENT = 1000
 # How long a memory skips supermemory after an outage, so a chat doesn't wait on it every turn.
 _PAUSE_SECONDS = 30.0
+# How long a memory skips supermemory after it refuses the API key (401) or says the account is out of credits or
+# quota (402). Only a person can fix either, so asking again every turn would only fill the log.
+_REFUSED_PAUSE_SECONDS = 300.0
 # The client a memory builds waits this long for an answer and doesn't retry: a retry can wait up to a minute on a
 # rate limit, and a chat turn can't. A failure pauses supermemory instead.
 _TIMEOUT_SECONDS = 10.0
@@ -45,6 +48,8 @@ _BUCKET_TRIES = 3
 # meaning.
 _MAX_FORGET = 500
 _MAX_FORGET_QUERY = 2000
+# How many of the ids supermemory couldn't forget an error names.
+_SHOWN_FAILURES = 10
 # Forgetting is never repeated on its own: a failure is reported instead.
 _NO_RETRIES = {'max_retries': 0}
 _NOTHING_FORGOTTEN = SimpleNamespace(matches=[], errors=[])
@@ -94,7 +99,8 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
         self._unsent: 'OrderedDict[str, Tuple[str, Dict[str, Any]]]' = OrderedDict()
         self._namespaces_with_buckets = set()
         self._bucket_tries: Dict[str, int] = {}
-        self._paused_until = 0.0
+        # When each pause ends, by namespace and action. None stands for every namespace, or every action.
+        self._paused_until: Dict[Tuple[Optional[str], Optional[str]], float] = {}
 
     def _add(self, message: List[Dict[str, Any]], user_id: Optional[str] = None, agent_id: Optional[str] = None):
         namespace = self._namespace(user_id, agent_id)
@@ -124,7 +130,7 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
         if set_buckets: self._add_buckets(namespace)
 
     def _add_buckets(self, namespace: str) -> None:
-        if not self._raise_on_failure and self._paused(): return
+        if not self._raise_on_failure and self._paused(namespace, 'add profile buckets to'): return
         try:
             self._client_for(namespace).profiles.set_buckets(namespace, buckets=self._profile_buckets,
                                                              request_options=_NO_RETRIES)
@@ -149,9 +155,10 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
             result = self._call('save to', namespace, functools.partial(
                 self._save_batch, namespace, documents[start:start + _MAX_BATCH]))
             if result is None:
-                # While supermemory is down or paused, the rest goes out with the next save. A refused request isn't
-                # kept: sent again, it would be refused again and take every later exchange down with it.
-                if self._paused(): self._keep_unsent(namespace, documents[start:])
+                # While supermemory is down, or paused for a refused key or an empty balance, the rest goes out with
+                # the next save. A refused request isn't kept: sent again, it would be refused again and take every
+                # later exchange down with it.
+                if self._paused(namespace, 'save to'): self._keep_unsent(namespace, documents[start:])
                 break
             results.extend(result.results)
         return results
@@ -215,14 +222,17 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
         namespace = self._namespace(user_id, agent_id)
         result = self._forget_call(namespace, lambda: self._client_for(namespace).memories.forget_matching(
             namespace, query=query, dry_run=dry_run, request_options=_NO_RETRIES))
-        return [{'id': match.id, 'memory': match.memory} for match in result.matches]
+        matches = [{'id': match.id, 'memory': match.memory} for match in result.matches]
+        if not dry_run and result.errors:
+            raise RuntimeError(_not_forgotten(namespace, result.errors, len(matches)))
+        return matches
 
     def forget_memories(self, memory_ids: Union[str, Sequence[str]], user_id: Optional[str] = None,
                         agent_id: Optional[str] = None) -> List[Dict[str, str]]:
         namespace = self._namespace(user_id, agent_id)
         if isinstance(memory_ids, str): memory_ids = [memory_ids]
         ids = list(dict.fromkeys(memory_id for memory_id in memory_ids if memory_id))
-        forgotten = []
+        forgotten, failed = [], []
         for start in range(0, len(ids), _MAX_FORGET):
             try:
                 result = self._forget_call(namespace, functools.partial(
@@ -231,9 +241,9 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
                 if not forgotten: raise
                 raise RuntimeError(f'{e} ({len(forgotten)} memories were already forgotten.)') from e
             forgotten.extend({'id': match.id, 'memory': match.memory} for match in result.matches)
-            for error in result.errors or []:
-                LOG.warning(f'supermemory: could not forget memory {error.id!r} in namespace {namespace!r}: '
-                            f'{error.error}')
+            failed.extend(result.errors or [])
+        # The ids supermemory couldn't forget, such as a missing one, raise once the others are forgotten.
+        if failed: raise RuntimeError(_not_forgotten(namespace, failed, len(forgotten)))
         return forgotten
 
     def _forget_ids(self, namespace: str, memory_ids: List[str]) -> Any:
@@ -252,23 +262,44 @@ class OnlineSupermemoryMemory(LazyLLMMemoryBase):
     def _call(self, action: str, namespace: str, request: Callable[[], _T]) -> Optional[_T]:
         '''Run a supermemory request that must not break or stall the app.'''
         if self._raise_on_failure: return request()
-        if self._paused(): return None
+        if self._paused(namespace, action): return None
         try:
             return request()
         except Exception as e:
             self._failed(action, namespace, e)
             return None
 
-    def _paused(self) -> bool:
-        return time.monotonic() < self._paused_until
+    def _paused(self, namespace: str, action: str) -> bool:
+        now, paused_until = time.monotonic(), self._paused_until
+        return any(now < paused_until.get(key, 0.0)
+                   for key in ((None, None), (None, action), (namespace, None), (namespace, action)))
+
+    def _pause(self, namespace: Optional[str], action: Optional[str], seconds: float) -> None:
+        now = time.monotonic()
+        with self._lock:
+            # Pauses that are over are dropped, so only the pauses in force are kept.
+            paused_until = {key: until for key, until in self._paused_until.items() if until > now}
+            paused_until[(namespace, action)] = max(paused_until.get((namespace, action), 0.0), now + seconds)
+            self._paused_until = paused_until
 
     def _failed(self, action: str, namespace: str, error: Exception) -> None:
+        status = getattr(error, 'status_code', None)
         if _is_outage(error):
-            self._paused_until = time.monotonic() + _PAUSE_SECONDS
-            LOG.warning(f'supermemory: could not {action} namespace {namespace!r}, skipping supermemory '
-                        f'for {_PAUSE_SECONDS:g} seconds: {_describe(error)}')
+            self._pause(None, None, _PAUSE_SECONDS)
+            skipping = f', skipping supermemory for {_PAUSE_SECONDS:g} seconds'
+        elif status in (401, 402):
+            # A refused key stops every request made with it, and with an api_key function each namespace has its
+            # own key. A 402 stops only the kind of request that got it, since search has a quota of its own.
+            scope = namespace if self._keys is not None else None
+            self._pause(scope, None if status == 401 else action, _REFUSED_PAUSE_SECONDS)
+            if status == 402:
+                skipping = ' (out of credits or quota), skipping that kind of request'
+            else:
+                skipping = f' (the API key was refused), skipping {"this namespace" if scope else "supermemory"}'
+            skipping += f' for {_REFUSED_PAUSE_SECONDS:g} seconds'
         else:
-            LOG.warning(f'supermemory: could not {action} namespace {namespace!r}: {_describe(error)}')
+            skipping = ''
+        LOG.warning(f'supermemory: could not {action} namespace {namespace!r}{skipping}: {_describe(error)}')
 
 
 def _exchanges(messages: List[Dict[str, Any]]) -> List[str]:
@@ -361,6 +392,12 @@ def _is_outage(error: Exception) -> bool:
 
 def _describe(error: Exception) -> str:
     return f'{type(error).__name__}: {error}'[:300]
+
+
+def _not_forgotten(namespace: str, errors: List[Any], forgotten: int) -> str:
+    shown = ', '.join(f'{error.id!r} ({error.error})' for error in errors[:_SHOWN_FAILURES])
+    more = f' and {len(errors) - _SHOWN_FAILURES} more' if len(errors) > _SHOWN_FAILURES else ''
+    return f'supermemory could not forget {shown}{more} in namespace {namespace!r}. Memories forgotten: {forgotten}.'
 
 
 def _recall_text(found: Optional[Any], profile: Optional[Any], max_chars: int) -> str:

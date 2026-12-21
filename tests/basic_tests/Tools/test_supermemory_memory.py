@@ -127,13 +127,62 @@ def test_an_outage_never_breaks_the_app_and_pauses_supermemory(fake):
 
 
 def test_a_refused_request_warns_without_pausing(fake):
-    fake.queue('POST', 'document/batch', httpx.Response(401, json={'error': 'Invalid API key'}))
+    fake.queue('POST', 'document/batch', httpx.Response(403, json={'error': 'Namespace write access denied'}))
     memory = fake.memory()
 
     memory.add('I am vegetarian', 'Noted.', user_id='alice')
     memory.add('Any dinner ideas?', 'Try a risotto.', user_id='alice')
 
     assert len(fake.sent('POST', 'document/batch')) == 2
+
+
+def test_a_refused_api_key_pauses_supermemory_for_5_minutes(fake, warnings, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr('lazyllm.tools.memory.supplier.supermemory.time', SimpleNamespace(monotonic=lambda: clock[0]))
+    fake.queue('POST', 'document/batch', httpx.Response(401, json={'error': 'Invalid API key'}))
+    memory = fake.memory()
+
+    memory.add('I am vegetarian', 'Noted.', user_id='alice')
+    clock[0] += 299
+    memory.get('Any dinner ideas?', user_id='alice')
+    memory.add('I live in Lisbon', 'Lovely.', user_id='alice')
+    clock[0] += 2
+    memory.add('Any dinner ideas?', 'Try a risotto.', user_id='alice')
+
+    # Only a person can fix the key, so nothing goes out for 5 minutes, and what wasn't saved goes out after.
+    assert [[doc['content'] for doc in body['documents']] for _, body in fake.sent('POST', 'document/batch')] == [
+        ['user: I am vegetarian\n\nassistant: Noted.'],
+        ['user: I am vegetarian\n\nassistant: Noted.', 'user: I live in Lisbon\n\nassistant: Lovely.',
+         'user: Any dinner ideas?\n\nassistant: Try a risotto.']]
+    assert len(fake.requests) == 2
+    assert len(warnings) == 1 and 'API key was refused' in warnings[0]
+
+
+def test_running_out_of_credits_pauses_only_the_kind_of_request_that_ran_out(fake):
+    fake.queue('POST', 'search', httpx.Response(402, json={'error': 'Insufficient credits'}))
+    memory = fake.memory()
+
+    memory.get('Any dinner ideas?', user_id='alice')
+    memory.add('I am vegetarian', 'Noted.', user_id='alice')
+    memory.get('Any dinner ideas?', user_id='alice')
+
+    # Search has a quota of its own, so saving and the profile carry on.
+    assert len(fake.sent('POST', 'search')) == 1
+    assert len(fake.sent('POST', 'document/batch')) == 1
+    assert len(fake.sent('POST', 'profile')) == 2
+
+
+def test_with_an_api_key_function_a_refused_key_pauses_only_its_namespace(fake):
+    keys = {'lazyllm:alice:default': 'sm_revoked_key', 'lazyllm:bob:default': 'sm_bob_key'}
+    fake.queue('POST', 'document/batch', httpx.Response(401, json={'error': 'Invalid API key'}))
+    memory = fake.memory(api_key=keys.get)
+
+    memory.add('I am vegetarian', 'Noted.', user_id='alice')
+    memory.add('I live in Lisbon', 'Lovely.', user_id='bob')
+    memory.add('Any dinner ideas?', 'Try a risotto.', user_id='alice')
+
+    assert [path.split('/')[2] for path, _ in fake.sent('POST', 'document/batch')] == [
+        'lazyllm:alice:default', 'lazyllm:bob:default']
 
 
 def test_raise_on_failure_surfaces_every_error(fake):
@@ -345,7 +394,7 @@ def test_forget_memories_forgets_exactly_the_given_ids_500_at_a_time(fake):
     fake.queue('DELETE', 'memories', httpx.Response(200, json={
         'count': 2, 'matches': [{'id': 'm0', 'memory': 'Alice lives at 1 Old Street'},
                                 {'id': 'm1', 'memory': 'Alice works at Acme'}],
-        'errors': [{'id': 'm2', 'error': 'Memory not found'}]}))
+        'errors': []}))
 
     forgotten = fake.memory().forget_memories([f'm{i}' for i in range(501)], user_id='alice')
 
@@ -650,3 +699,23 @@ def test_a_forget_that_fails_partway_says_how_many_were_already_forgotten(fake):
 
     with pytest.raises(RuntimeError, match='500 memories were already forgotten'):
         fake.memory().forget_memories([f'm{i}' for i in range(501)], user_id='alice')
+
+
+def test_ids_that_could_not_be_forgotten_raise_once_the_rest_are_forgotten(fake):
+    fake.queue('DELETE', 'memories', httpx.Response(200, json={
+        'count': 499, 'matches': [{'id': f'm{i}', 'memory': f'Memory {i}'} for i in range(1, 500)],
+        'errors': [{'id': 'm0', 'error': 'Memory not found'}]}),
+        httpx.Response(200, json={'count': 1, 'matches': [{'id': 'm500', 'memory': 'Memory 500'}], 'errors': []}))
+
+    with pytest.raises(RuntimeError, match=r"could not forget 'm0' \(Memory not found\).*Memories forgotten: 500"):
+        fake.memory().forget_memories([f'm{i}' for i in range(501)], user_id='alice')
+    assert [len(body['ids']) for _, body in fake.sent('DELETE', 'memories')] == [500, 1]
+
+
+def test_a_forget_by_meaning_that_could_not_forget_a_match_raises(fake):
+    fake.queue('DELETE', 'memories/semantic', httpx.Response(200, json={
+        'count': 1, 'matches': [{'id': 'm9', 'memory': 'Alice lives at 1 Old Street'}],
+        'errors': [{'id': 'm8', 'error': 'Memory not found'}]}))
+
+    with pytest.raises(RuntimeError, match=r"could not forget 'm8' \(Memory not found\).*Memories forgotten: 1"):
+        fake.memory().forget('my old address', user_id='alice', dry_run=False)

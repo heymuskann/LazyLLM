@@ -82,7 +82,7 @@ add_chinese_doc('SupermemoryMemory', '''\
 - 每个用户和智能体的组合都有自己的 supermemory 命名空间：``lazyllm:<user_id>:<agent_id>``，缺少的 id 记为 ``default``。含有其他字符的 id 会转成可读形式，并附上这对 id 的哈希，因此两个用户永远不会共用一个命名空间。
 - ``add`` 把每次交流（一条用户消息及其后的回复）按其文本生成的 id 只保存一次，所以再次传入的 history 不会被重复保存。系统提示词和工具消息不会被保存。带文件的消息只保存其文本，服务器上的文件路径不会被保存或检索。
 - ``get(query)`` 先返回与消息相关的记忆，然后每个画像分组各一节，最后是画像的其余部分："About the user"（长期事实）和 "Recent context"（近期情况）。``get()`` 只返回画像。已显示过的记忆不会重复。
-- 每个请求的超时为 10 秒，且不重试。连不上 supermemory 时，保存和召回只记录一条警告，应用照常运行：该记忆在 30 秒内跳过 supermemory，并保留最多 1000 次未能保存的交流，随下一次保存一起发送。
+- 每个请求的超时为 10 秒，且不重试。连不上 supermemory 时，保存和召回只记录一条警告，应用照常运行：该记忆在 30 秒内跳过 supermemory，并保留最多 1000 次未能保存的交流，随下一次保存一起发送。supermemory 拒绝 API 密钥或账户额度用尽时，也会这样跳过 5 分钟：密钥被拒时，跳过用这个密钥发出的所有请求；额度用尽时，只跳过用尽额度的那类请求。
 
 Args:
     api_key (str or Callable[[str], str], optional): supermemory 的 API 密钥。默认依次读取 ``LAZYLLM_SUPERMEMORY_API_KEY`` 和 ``SUPERMEMORY_API_KEY``。也可以传入一个函数，接收命名空间并返回密钥，从而让每个命名空间使用自己的密钥，例如每个用户一个限定范围的密钥。函数对某个命名空间不返回密钥时，会记录警告并跳过该命名空间，绝不会改用其他密钥。
@@ -104,7 +104,7 @@ Long-term memory backed by supermemory (https://supermemory.ai). Use it through 
 - Each user and agent pair gets its own supermemory namespace: ``lazyllm:<user_id>:<agent_id>``, with ``default`` for a missing id. An id with other characters gets a readable form plus a hash of the exact pair, so two users never share a namespace.
 - ``add`` saves each exchange (a user message and the replies after it) once, under an id made from its text, so history that's passed again isn't saved twice. System prompts and tool messages aren't saved. A message with files keeps its text only: the paths of the files on the server are never saved or searched.
 - ``get(query)`` returns the memories related to the message, then one section per profile bucket, then the rest of the user's profile: "About the user" (lasting facts) and "Recent context". ``get()`` returns the profile only. A memory is never shown twice.
-- Each request has a 10 second timeout and isn't retried. When supermemory can't be reached, saving and recall log a warning and the app carries on: that memory skips supermemory for 30 seconds, and keeps up to 1000 exchanges it couldn't save to send with the next save.
+- Each request has a 10 second timeout and isn't retried. When supermemory can't be reached, saving and recall log a warning and the app carries on: that memory skips supermemory for 30 seconds, and keeps up to 1000 exchanges it couldn't save to send with the next save. When supermemory refuses the API key or the account runs out of credits, it's skipped the same way for 5 minutes: every request made with the refused key, or only the kind of request that ran out.
 
 Args:
     api_key (str or Callable[[str], str], optional): A supermemory API key. Defaults to ``LAZYLLM_SUPERMEMORY_API_KEY``, then ``SUPERMEMORY_API_KEY``. A function that takes a namespace and returns a key gives each namespace its own key, such as a scoped key per user. When it returns no key for a namespace, that namespace is skipped with a warning, so another key is never used.
@@ -154,7 +154,7 @@ Returns:
     List[Dict[str, str]]: 每条匹配记忆的 ``id`` 和 ``memory``。
 
 Raises:
-    RuntimeError: supermemory 未能完成操作时抛出。
+    RuntimeError: supermemory 未能完成操作，或有找到的记忆未能遗忘时抛出。
 ''')
 
 add_english_doc('OnlineSupermemoryMemory.forget', '''\
@@ -172,7 +172,7 @@ Returns:
     List[Dict[str, str]]: The ``id`` and ``memory`` of each match.
 
 Raises:
-    RuntimeError: If supermemory could not do it.
+    RuntimeError: If supermemory could not do it, or could not forget some of the memories it found.
 ''')
 
 add_chinese_doc('OnlineSupermemoryMemory.forget_memories', '''\
@@ -184,10 +184,10 @@ Args:
     agent_id (str, optional): 哪个智能体的记忆。
 
 Returns:
-    List[Dict[str, str]]: 每条已遗忘记忆的 ``id`` 和 ``memory``。无法遗忘的 id（例如不存在的 id）会记录警告并略去，已遗忘的不会回滚。
+    List[Dict[str, str]]: 每条已遗忘记忆的 ``id`` 和 ``memory``。
 
 Raises:
-    RuntimeError: supermemory 未能完成操作时抛出；中途失败时，错误信息会说明已遗忘了多少条记忆。
+    RuntimeError: supermemory 未能完成操作时抛出；中途失败时，错误信息会说明已遗忘了多少条记忆。部分 id 无法遗忘时（例如不存在的 id），会先遗忘其余的记忆，再在错误信息中列出这些 id。
 ''')
 
 add_english_doc('OnlineSupermemoryMemory.forget_memories', '''\
@@ -199,8 +199,8 @@ Args:
     agent_id (str, optional): Which agent's memories.
 
 Returns:
-    List[Dict[str, str]]: The ``id`` and ``memory`` of each memory that was forgotten. An id that couldn't be forgotten, such as a missing one, is logged and left out, and the others stay forgotten.
+    List[Dict[str, str]]: The ``id`` and ``memory`` of each memory that was forgotten.
 
 Raises:
-    RuntimeError: If supermemory could not do it. When it fails partway, the message says how many memories were already forgotten.
+    RuntimeError: If supermemory could not do it. When it fails partway, the message says how many memories were already forgotten. When it can't forget some of the ids, such as a missing one, it forgets the others first, and the message names those ids.
 ''')
